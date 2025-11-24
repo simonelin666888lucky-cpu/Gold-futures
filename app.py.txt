@@ -1,0 +1,205 @@
+import streamlit as st
+import yfinance as yf
+import pandas as pd
+import plotly.graph_objs as go
+from datetime import datetime
+import pytz
+import time
+
+# ---------------------------------------------------------
+# 1. 页面配置与初始化
+# ---------------------------------------------------------
+st.set_page_config(
+    page_title="黄金期货(COMEX) 实时管理平台",
+    page_icon="⚱️",
+    layout="wide"
+)
+
+# 初始化模拟账户 Session State
+if 'balance' not in st.session_state:
+    st.session_state.balance = 100000.0  # 初始资金 10万美金
+if 'positions' not in st.session_state:
+    st.session_state.positions = []  # 持仓列表
+if 'trade_log' not in st.session_state:
+    st.session_state.trade_log = []  # 交易记录
+
+# ---------------------------------------------------------
+# 2. 核心功能函数
+# ---------------------------------------------------------
+
+def get_ny_time():
+    """获取当前的纽约时间"""
+    ny_tz = pytz.timezone('America/New_York')
+    ny_now = datetime.now(ny_tz)
+    return ny_now
+
+def get_gold_data():
+    """获取实时黄金期货数据 (GC=F)"""
+    try:
+        # 获取当天数据，1分钟间隔
+        ticker = yf.Ticker("GC=F")
+        data = ticker.history(period="1d", interval="1m")
+        
+        if data.empty:
+            # 如果当前非交易时间导致空数据，获取最近5天数据
+            data = ticker.history(period="5d", interval="1h")
+            
+        return data
+    except Exception as e:
+        st.error(f"数据获取失败，请检查网络连接: {e}")
+        return pd.DataFrame()
+
+def calculate_pnl(current_price):
+    """计算持仓盈亏"""
+    total_pnl = 0
+    for pos in st.session_state.positions:
+        if pos['type'] == 'Buy':
+            pnl = (current_price - pos['price']) * pos['amount']
+        else: # Sell
+            pnl = (pos['price'] - current_price) * pos['amount']
+        pos['pnl'] = pnl
+        total_pnl += pnl
+    return total_pnl
+
+# ---------------------------------------------------------
+# 3. 侧边栏：控制台与账户概览
+# ---------------------------------------------------------
+st.sidebar.title("🎮 管理控制台")
+
+# 自动刷新设置
+auto_refresh = st.sidebar.checkbox("开启自动刷新 (每60秒)", value=False)
+if auto_refresh:
+    time.sleep(60)
+    st.rerun()
+
+if st.sidebar.button("🔄 立即刷新数据"):
+    st.rerun()
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("💰 账户资产")
+st.sidebar.metric("可用余额 (USD)", f"${st.session_state.balance:,.2f}")
+
+# ---------------------------------------------------------
+# 4. 主界面：行情与时间
+# ---------------------------------------------------------
+st.title("⚱️ COMEX 黄金期货 (Gold Futures)")
+
+# 获取数据和时间
+ny_time = get_ny_time()
+df = get_gold_data()
+
+if not df.empty:
+    current_price = df['Close'].iloc[-1]
+    prev_price = df['Open'].iloc[0]
+    change = current_price - prev_price
+    change_pct = (change / prev_price) * 100
+
+    # 顶部指标栏
+    col1, col2, col3 = st.columns(3)
+    
+    with col1:
+        st.metric(
+            label="最新价格 (USD/oz)", 
+            value=f"${current_price:,.2f}", 
+            delta=f"{change:+.2f} ({change_pct:+.2f}%)"
+        )
+    
+    with col2:
+        st.metric(
+            label="纽约时间 (EST/EDT)", 
+            value=ny_time.strftime("%H:%M:%S"),
+            delta=ny_time.strftime("%Y-%m-%d"),
+            delta_color="off"
+        )
+        
+    with col3:
+        # 简单的市场状态判断（仅供参考）
+        market_hour = ny_time.hour
+        # COMEX主要交易时间大约是周日-周五 6:00 PM - 5:00 PM ET
+        is_open = True # 简化处理，实际需复杂逻辑
+        st.metric("市场状态", "交易中 🟢" if is_open else "休市 🔴")
+
+    # ---------------------------------------------------------
+    # 5. 交互式K线图
+    # ---------------------------------------------------------
+    st.subheader("📈 实时走势图")
+    
+    fig = go.Figure(data=[go.Candlestick(
+        x=df.index,
+        open=df['Open'],
+        high=df['High'],
+        low=df['Low'],
+        close=df['Close'],
+        name="Gold"
+    )])
+    
+    fig.update_layout(
+        height=400, 
+        margin=dict(l=20, r=20, t=20, b=20),
+        xaxis_rangeslider_visible=False,
+        template="plotly_dark"
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    # ---------------------------------------------------------
+    # 6. 交易执行面板
+    # ---------------------------------------------------------
+    st.markdown("---")
+    st.subheader("⚡ 交易操作")
+    
+    t_col1, t_col2, t_col3 = st.columns([1, 1, 2])
+    
+    with t_col1:
+        trade_action = st.selectbox("操作方向", ["Buy (做多)", "Sell (做空)"])
+    
+    with t_col2:
+        trade_amount = st.number_input("数量 (盎司)", min_value=1, value=10)
+
+    with t_col3:
+        st.write(f"预估金额: ${(trade_amount * current_price):,.2f}")
+        if st.button("下单执行", type="primary"):
+            # 记录交易
+            new_trade = {
+                "time": ny_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "type": "Buy" if "Buy" in trade_action else "Sell",
+                "price": current_price,
+                "amount": trade_amount,
+                "pnl": 0.0
+            }
+            st.session_state.positions.append(new_trade)
+            st.session_state.trade_log.append(new_trade)
+            st.success(f"成功在 ${current_price:.2f} {trade_action} {trade_amount} 盎司")
+            time.sleep(1)
+            st.rerun()
+
+    # ---------------------------------------------------------
+    # 7. 持仓管理与监控
+    # ---------------------------------------------------------
+    st.subheader("📋 当前持仓监控")
+    
+    if st.session_state.positions:
+        # 实时计算盈亏
+        total_unrealized_pnl = calculate_pnl(current_price)
+        
+        # 展示持仓表格
+        pos_df = pd.DataFrame(st.session_state.positions)
+        st.dataframe(pos_df.style.format({
+            "price": "${:.2f}", 
+            "pnl": "${:+.2f}"
+        }), use_container_width=True)
+        
+        st.metric("浮动总盈亏", f"${total_unrealized_pnl:+.2f}", 
+                  delta_color="normal")
+        
+        if st.button("⚠️ 平仓所有头寸"):
+            # 结算资金
+            st.session_state.balance += total_unrealized_pnl
+            st.session_state.positions = []
+            st.warning("所有头寸已平仓，资金已结算。")
+            time.sleep(1)
+            st.rerun()
+    else:
+        st.info("当前无持仓。")
+
+else:
+    st.warning("正在连接 COMEX 数据源，请稍候或点击刷新...")
